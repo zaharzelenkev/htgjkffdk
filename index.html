@@ -120,6 +120,7 @@
   #crosshair.hot::before { inset: -5px; border-color: var(--accent); box-shadow: 0 0 12px rgba(79,216,255,.75); }
   #crosshair.hot i { background: var(--accent); }
   #crosshair.blocked::before { inset: -2px; border-color: var(--warn); }
+  #crosshair.free { opacity: .55; }                 /* свободный курсор: прицел в центре — запасная цель для клавиши E */
   #hint {
     position: absolute; left: 50%; top: calc(50% + 36px); transform: translateX(-50%);
     padding: 8px 14px; border-radius: 10px; background: var(--panel-strong); border: 1px solid var(--line);
@@ -228,12 +229,13 @@
     <div class="chip" id="chipChiller"><i class="dot"></i><span>Чиллер</span><b>ВЫКЛ · 26.0 °C</b></div>
     <div class="chip" id="chipSmoke"><i class="dot"></i><span>Задымлённость</span><b>0%</b></div>
     <div class="chip" id="chipLaser"><i class="dot"></i><span>Лазер</span><b>ВЫКЛ</b></div>
+    <div class="chip" id="chipMode"><i class="dot"></i><span>Управление</span><b>КУРСОР</b></div>
   </section>
 
   <div id="toasts"></div>
   <div id="crosshair"><i></i></div>
   <div id="hint"><b id="hintName"></b><span id="hintAction"></span></div>
-  <div id="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> ходьба · <kbd>Shift</kbd> бег · мышь — обзор · <kbd>ЛКМ</kbd>/<kbd>E</kbd> действие · <kbd>Esc</kbd> пауза · <kbd>T</kbd> сценарий · <kbd>H</kbd> справка · <kbd>M</kbd> звук</div>
+  <div id="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> ходьба · <kbd>Пробел</kbd> бег · <kbd>Стрелки</kbd> обзор · <kbd>ЛКМ</kbd>/<kbd>E</kbd> действие · <kbd>Shift</kbd> обзор мышью · <kbd>Esc</kbd> пауза · <kbd>T</kbd> сценарий · <kbd>H</kbd> справка · <kbd>M</kbd> звук</div>
 </div>
 
 <!-- Стартовый экран -->
@@ -245,16 +247,17 @@
     <div class="cards" id="startCards"></div>
     <div class="howto">
       <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> ходьба</span>
-      <span><kbd>Shift</kbd> бег</span>
-      <span>мышь — обзор</span>
+      <span><kbd>Пробел</kbd> бег</span>
+      <span><kbd>Стрелки</kbd> обзор</span>
       <span><kbd>ЛКМ</kbd> / <kbd>E</kbd> действие</span>
+      <span><kbd>Shift</kbd> обзор мышью</span>
       <span><kbd>Esc</kbd> пауза</span>
       <span><kbd>T</kbd> сменить сценарий</span>
       <span><kbd>H</kbd> справка</span>
       <span><kbd>M</kbd> звук</span>
     </div>
     <div class="actions"><button id="btnStart" class="btn primary" type="button">Начать тренировку</button></div>
-    <p class="hintline">Наведите прицел в центре экрана на объект — появится подсказка с названием и действием. Маркер <i class="tri"></i> показывает, куда идти дальше.</p>
+    <p class="hintline">Курсор свободен: наведите его на объект — появится подсказка с названием и действием, кликните ЛКМ или нажмите E. Камера поворачивается стрелками или перетаскиванием мыши. Удерживайте <kbd>Shift</kbd>, чтобы управлять обзором движением мыши. Маркер <i class="tri"></i> показывает, куда идти дальше.</p>
   </div>
 </div>
 
@@ -1833,7 +1836,14 @@ function startGame(THREE) {
     fiber: { power: false, workpiece: false, focused: false, running: false, cutting: false, completed: false, progress: 0, cutDone: 0, segIndex: 0, segDist: 0, ventFlag: false },
     diode: { power: false, air: false, workpiece: false, focused: false, running: false, cutting: false, completed: false, progress: 0, ventFlag: false, airFlag: false },
   };
-  const ui = { modalOpen: false, hudTimer: 0, hudDirty: true, stepsSig: '', lastHover: null, everLocked: false, fallbackLook: false, unlockTime: 0, lockTimer: 0, hintSig: '', smokeShown: -1 };
+  const ui = {
+    modalOpen: false, hudTimer: 0, hudDirty: true, stepsSig: '', smokeShown: -1,
+    // наведение: цель под курсором, цель под прицелом в центре и активная цель (для подсказки и действия)
+    lastHover: null, cursorDef: null, centerDef: null, activeDef: null, hintSig: '', crossCls: '', hintPos: '', cursorStyle: '',
+    // режимы управления: свободный курсор (по умолчанию) и захват курсора на время удержания Shift
+    fpsMode: false, shiftHeld: false, lockHintShown: false, dragLook: false, mouseInside: false,
+    lockTime: 0, unlockTime: 0, skipMove: false,
+  };
 
   // --------------------------------------------------------------------------
   //  2.19. Интерактивные объекты: регистрация, наведение прицела, подсветка
@@ -1882,49 +1892,77 @@ function startGame(THREE) {
 
   function isVisible(o) { for (let p = o; p; p = p.parent) if (!p.visible) return false; return true; }
 
-  // Луч из центра экрана: первый видимый объект либо интерактивен, либо заслоняет цель
-  function updateInteraction() {
-    raycaster.setFromCamera(CENTER, camera);
+  const MOUSE = new THREE.Vector2(0, 0);                 // положение курсора в координатах экрана (-1…1)
+  const mousePx = { x: 0, y: 0 };                       // положение курсора в пикселях (для подсказки)
+
+  // Луч через заданную точку экрана: первый видимый объект либо интерактивен, либо заслоняет цель
+  function pickAt(ndc) {
+    raycaster.setFromCamera(ndc, camera);
     const hits = raycaster.intersectObjects(rayTargets, false);
-    let def = null;
     for (const h of hits) {
       if (!isVisible(h.object)) continue;
       let o = h.object;
       while (o && !o.userData.interactable) o = o.parent;
-      def = o ? o.userData.interactable : null;
-      break;
+      return o ? o.userData.interactable : null;
     }
-    if (def !== ui.lastHover) {
+    return null;
+  }
+  function isEnabled(def) { return def.enabled ? def.enabled() : true; }
+  function actionText(def) { return typeof def.action === 'function' ? def.action() : def.action; }
+
+  // Активная цель: при захваченном курсоре — прицел в центре экрана; при свободном курсоре — объект под курсором,
+  // а если под курсором ничего нет — прицел в центре (им можно управлять стрелками)
+  function updateInteraction() {
+    const free = !ui.fpsMode;
+    const center = pickAt(CENTER);
+    const cursor = free && ui.mouseInside ? pickAt(MOUSE) : null;
+    const def = free ? (cursor || center) : center;
+    ui.centerDef = center; ui.cursorDef = cursor; ui.activeDef = def;
+    if (def !== ui.lastHover) {                         // подсветка контура выбранного объекта
       if (ui.lastHover) setHighlight(ui.lastHover, false);
       if (def) setHighlight(def, true);
       ui.lastHover = def;
     }
-    let sig = '', cls = '';
+    // подсказка с названием и действием
+    let sig = '';
     if (def) {
-      const en = def.enabled ? def.enabled() : true;
-      const action = typeof def.action === 'function' ? def.action() : def.action;
-      const text = en ? 'ЛКМ / E — ' + action : (def.why ? def.why() : 'сейчас недоступно');
-      sig = def.name + '|' + text;
-      cls = en ? 'hot' : 'blocked';
+      const en = isEnabled(def);
+      sig = def.name + '|' + (en ? 'ЛКМ / E — ' + actionText(def) : (def.why ? def.why() : 'сейчас недоступно'));
       $('hint').className = 'show' + (en ? '' : ' off');
     } else $('hint').className = '';
-    if (cls !== ui.crossCls) { ui.crossCls = cls; $('crosshair').className = cls; }
     if (sig !== ui.hintSig) {                           // обновляем DOM только при изменении текста
       ui.hintSig = sig;
       if (def) { $('hintName').textContent = def.name; $('hintAction').textContent = sig.slice(def.name.length + 1); }
     }
+    // положение подсказки: рядом с курсором, если цель под курсором; иначе под прицелом
+    const hint = $('hint');
+    const pos = free && cursor ? Math.round(mousePx.x / 3) + ',' + Math.round(mousePx.y / 3) : 'center';
+    if (pos !== ui.hintPos) {
+      ui.hintPos = pos;
+      if (pos === 'center') { hint.style.left = ''; hint.style.top = ''; } else {
+        const y = mousePx.y + 28;
+        hint.style.left = clamp(mousePx.x, 170, window.innerWidth - 170) + 'px';
+        hint.style.top = (y + 80 > window.innerHeight ? mousePx.y - 78 : y) + 'px';
+      }
+    }
+    // прицел в центре: показывает, какой объект выберет клавиша E, когда курсор не наведён на объект
+    const cls = (center ? (isEnabled(center) ? 'hot' : 'blocked') : '') + (free ? ' free' : '');
+    if (cls !== ui.crossCls) { ui.crossCls = cls; $('crosshair').className = cls; }
+    // вид курсора при свободном режиме
+    const cur = ui.dragLook ? 'grabbing' : (free && cursor ? 'pointer' : 'default');
+    if (cur !== ui.cursorStyle) { ui.cursorStyle = cur; canvas.style.cursor = cur; }
   }
 
-  function useHovered() {
-    const def = ui.lastHover;
+  function useDef(def) {
     if (!def || state.phase === 'failed') return;
-    if (def.enabled && !def.enabled()) {
+    if (!isEnabled(def)) {
       Sfx.play('error');
       if (def.why) toast('info', def.name, def.why());
       return;
     }
     def.onUse();
   }
+  function useHovered() { useDef(ui.activeDef); }
 
   // --------------------------------------------------------------------------
   //  2.20. Игрок: ходьба, обзор, столкновения
@@ -1944,7 +1982,7 @@ function startGame(THREE) {
   function updatePlayer(dt) {
     const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
     const s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
-    const speed = keys.ShiftLeft || keys.ShiftRight ? 5.2 : 3.2;
+    const speed = keys.Space ? 5.2 : 3.2;               // бег — на пробеле (Shift занят переключением режима обзора)
     const sin = Math.sin(player.yaw), cos = Math.cos(player.yaw);
     let tx = 0, tz = 0;
     if (f || s) {                                       // вперёд = (-sin, -cos), вправо = (cos, -sin)
@@ -1961,7 +1999,7 @@ function startGame(THREE) {
     const moving = Math.hypot(player.vx, player.vz);
     player.bob += moving * dt * 2.6;
     const bobY = Math.sin(player.bob * 2) * 0.016 * clamp(moving / 3, 0, 1);
-    // стрелки — обзор с клавиатуры (запасной вариант без захвата мыши)
+    // стрелки — обзор с клавиатуры (работает при свободном курсоре)
     const turn = (keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0);
     const look = (keys.ArrowUp ? 1 : 0) - (keys.ArrowDown ? 1 : 0);
     player.yaw += turn * 1.9 * dt;
@@ -2805,11 +2843,12 @@ function startGame(THREE) {
     setChip('chipChiller', state.chillerOn ? (state.coolantTemp <= 22 ? 'on' : 'warn') : '', (state.chillerOn ? 'ВКЛ' : 'ВЫКЛ') + ' · ' + state.coolantTemp.toFixed(1) + ' °C');
     setChip('chipSmoke', state.smoke > 0.02 ? 'warn' : 'on', Math.round(state.smoke * 100) + '%');
     setChip('chipLaser', working ? 'warn' : '', working ? 'РАБОТА' : 'ВЫКЛ');
+    refreshModeChip();
   }
 
   // Универсальное модальное окно
   function showModal(o) {
-    ui.modalOpen = true; ui.modalEscape = o.onEscape || null;
+    ui.modalOpen = true; ui.modalEscape = o.onEscape || null; ui.dragLook = false;
     $('modalBox').className = 'card small ' + (o.kind || 'info');
     $('modalKicker').textContent = o.kicker || '';
     $('modalTitle').textContent = o.title || '';
@@ -2875,9 +2914,10 @@ function startGame(THREE) {
     showModal({
       kind: 'info', kicker: 'УПРАВЛЕНИЕ', title: 'Как работать с тренажёром',
       list: [
-        'W, A, S, D — ходьба; Shift — бег; мышь — обзор (клик по экрану захватывает курсор).',
-        'ЛКМ или E — действие с объектом, на который наведён прицел в центре экрана.',
-        'Esc — пауза, T — выбор сценария, H — справка, M — звук. Стрелки — обзор с клавиатуры.',
+        'W, A, S, D — ходьба; Пробел — бег; стрелки — поворот камеры с клавиатуры.',
+        'Курсор свободен: наведите его на объект и кликните ЛКМ (или нажмите E). Перетаскивание мышью по пустому месту (или с зажатой ПКМ) тоже поворачивает камеру.',
+        'Удерживайте Shift — курсор захватывается, и камера управляется движением мыши, как в шутере; целью становится прицел в центре экрана. Отпустите Shift — курсор снова свободен.',
+        'Esc — пауза, T — выбор сценария, H — справка, M — звук.',
         ['Маркер ', tri, ' над объектом и строка «Следующее действие» подсказывают, куда идти.'],
         'Шкала безопасности снижается при каждом нарушении ТБ; авария завершает сценарий.',
       ],
@@ -2946,6 +2986,8 @@ function startGame(THREE) {
   function pause() {
     if (!state.started) return;
     state.paused = true;
+    ui.dragLook = false;
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     $('pauseNote').textContent = PAUSE_NOTE;
     $('pauseScreen').classList.remove('hidden');
     Sfx.loop('fan', 0); Sfx.loop('chiller', 0); Sfx.loop('laser', 0);
@@ -2954,40 +2996,57 @@ function startGame(THREE) {
     state.paused = false;
     $('pauseScreen').classList.add('hidden');
   }
+  function tryResume() { Sfx.unlock(); resume(); }      // возвращаемся в игру со свободным курсором
 
-  // --- захват курсора (Pointer Lock) ---
+  // --- два режима управления ---
+  //  1) Свободный курсор (по умолчанию): курсор виден, объект выбирается наведением и кликом,
+  //     камера поворачивается стрелками или перетаскиванием мыши.
+  //  2) Захват курсора (пока удерживается Shift): камера управляется движением мыши, цель — прицел в центре экрана.
+  function refreshModeChip() {
+    if (ui.fpsMode) setChip('chipMode', 'on', 'ОБЗОР МЫШЬЮ');
+    else if (ui.shiftHeld && canPlay() && canvas.requestPointerLock) setChip('chipMode', 'warn', 'КЛИКНИТЕ');
+    else setChip('chipMode', '', 'КУРСОР');
+  }
+  function onLockError() {                              // браузер отказал: обычно нет «жеста пользователя» — нужен клик
+    ui.fpsMode = false;
+    if (ui.shiftHeld && !ui.lockHintShown) {
+      ui.lockHintShown = true;
+      toast('info', 'Захват курсора', 'Удерживайте Shift и кликните — браузер разрешает захват курсора только после клика.', 6500);
+    }
+    refreshModeChip();
+  }
   function requestLock() {
-    if (!canvas.requestPointerLock) { ui.fallbackLook = true; return; }
+    if (!canvas.requestPointerLock) {
+      toast('warn', 'Захват курсора недоступен', 'В этом браузере обзор мышью не поддерживается — поворачивайте камеру стрелками.');
+      return;
+    }
     try {
       const p = canvas.requestPointerLock();
-      if (p && typeof p.catch === 'function') p.catch(() => { if (!ui.everLocked) ui.fallbackLook = true; });
-    } catch (err) { if (!ui.everLocked) ui.fallbackLook = true; }
+      if (p && typeof p.catch === 'function') p.catch(onLockError);
+    } catch (err) { onLockError(); }
   }
-  function tryResume() {
-    Sfx.unlock();
-    if (!canvas.requestPointerLock) { ui.fallbackLook = true; resume(); return; }
+  function enterFpsMode() {                             // Shift нажат
+    ui.shiftHeld = true;
+    refreshModeChip();
+    if (!canPlay() || ui.fpsMode) return;
     requestLock();
-    if (!ui.everLocked) { resume(); return; }               // первый вход — начинаем сразу
-    // повторный вход: ждём подтверждения захвата; если браузер отказал (кулдаун после Esc) — остаёмся на паузе
-    clearTimeout(ui.lockTimer);
-    ui.lockTimer = setTimeout(() => {
-      if (document.pointerLockElement !== canvas) {
-        pause();
-        $('pauseNote').textContent = 'Браузер не дал сразу захватить курсор. Нажмите «Продолжить» ещё раз.';
-      }
-    }, 500);
+  }
+  function exitFpsMode() {                              // Shift отпущен
+    ui.shiftHeld = false; ui.dragLook = false;
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    refreshModeChip();
   }
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === canvas) {
-      ui.everLocked = true; ui.fallbackLook = false; ui.lockTime = performance.now(); ui.skipMove = true;
-      clearTimeout(ui.lockTimer);
-      resume();
+      if (!ui.shiftHeld) { document.exitPointerLock(); return; }   // Shift успели отпустить, пока браузер подтверждал захват
+      ui.fpsMode = true; ui.dragLook = false;
+      ui.lockTime = performance.now(); ui.skipMove = true;
     } else {
-      ui.unlockTime = performance.now();
-      if (state.started && !ui.modalOpen) pause();
+      ui.fpsMode = false; ui.unlockTime = performance.now();
     }
+    refreshModeChip();
   });
-  document.addEventListener('pointerlockerror', () => { if (!ui.everLocked) ui.fallbackLook = true; });
+  document.addEventListener('pointerlockerror', onLockError);
 
   const canPlay = () => state.started && !state.paused && !ui.modalOpen;
   function toggleMute() {
@@ -3007,33 +3066,61 @@ function startGame(THREE) {
   window.addEventListener('keydown', (e) => {
     keys[e.code] = true;
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+    if (e.key === 'Shift') { if (!ui.shiftHeld) enterFpsMode(); return; }   // удержание Shift — захват курсора и обзор мышью
     if (e.repeat) return;
     if (e.code === 'KeyE') { if (canPlay()) useHovered(); }
     else if (e.code === 'KeyM') toggleMute();
     else if (e.code === 'KeyT') { if (state.started && !ui.modalOpen) openScenarioModal(); }
     else if (e.code === 'KeyH') { if (state.started && !ui.modalOpen) showHelpModal(); }
     else if (e.code === 'Escape') {
-      if (document.pointerLockElement) document.exitPointerLock();
+      if (document.pointerLockElement) document.exitPointerLock();      // выход из захвата — обратно в свободный курсор
       else if (ui.modalOpen) { if (ui.modalEscape) ui.modalEscape(); }
       else if (state.started && performance.now() - ui.unlockTime > 400) { if (state.paused) tryResume(); else pause(); }
     }
   });
-  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
-  window.addEventListener('blur', () => { for (const k of Object.keys(keys)) keys[k] = false; });
+  window.addEventListener('keyup', (e) => {
+    keys[e.code] = false;
+    if (e.key === 'Shift') exitFpsMode();
+  });
+  window.addEventListener('blur', () => {
+    for (const k of Object.keys(keys)) keys[k] = false;
+    if (ui.shiftHeld) exitFpsMode();
+  });
+  // Движение мыши: запоминаем положение курсора; при захвате — обзор, при свободном курсоре — обзор перетаскиванием
+  function trackMouse(e) {
+    const r = canvas.getBoundingClientRect();
+    mousePx.x = e.clientX; mousePx.y = e.clientY;
+    MOUSE.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    ui.mouseInside = e.target === canvas;
+  }
   document.addEventListener('mousemove', (e) => {
+    trackMouse(e);
     if (!canPlay()) return;
-    if (document.pointerLockElement !== canvas && !ui.fallbackLook) return;
-    if (performance.now() - (ui.lockTime || 0) < 150) return;          // рывок мыши сразу после захвата курсора — игнорируем
-    if (ui.skipMove) { ui.skipMove = false; return; }                 // первое событие движения после захвата часто содержит ложное смещение
-    const mx = clamp(e.movementX || 0, -260, 260), my = clamp(e.movementY || 0, -260, 260);
-    player.yaw -= mx * 0.0022;
-    player.pitch = clamp(player.pitch - my * 0.0022, -1.45, 1.45);
+    const locked = document.pointerLockElement === canvas;
+    if (!locked && !ui.dragLook) return;
+    if (locked) {
+      if (performance.now() - ui.lockTime < 150) return;        // рывок мыши сразу после захвата курсора — игнорируем
+      if (ui.skipMove) { ui.skipMove = false; return; }         // первое событие движения после захвата часто содержит ложное смещение
+    }
+    const k = locked ? 0.0022 : 0.0034;
+    player.yaw -= clamp(e.movementX || 0, -260, 260) * k;
+    player.pitch = clamp(player.pitch - clamp(e.movementY || 0, -260, 260) * k, -1.45, 1.45);
   });
+  // Клик по холсту: при свободном курсоре — действие с объектом под курсором либо начало обзора перетаскиванием
   canvas.addEventListener('mousedown', (e) => {
-    if (e.button !== 0 || !canPlay()) return;
-    if (document.pointerLockElement === canvas || ui.fallbackLook) useHovered();
-    else requestLock();
+    if (!canPlay()) return;
+    const locked = document.pointerLockElement === canvas;
+    if (ui.shiftHeld && !locked) { requestLock(); return; }      // браузер требует клик для захвата курсора
+    if (e.button === 0) {
+      if (locked) { useHovered(); return; }
+      trackMouse(e);
+      const def = pickAt(MOUSE);
+      if (def) { useDef(def); return; }
+      ui.dragLook = true;
+    } else if (e.button === 2 && !locked) ui.dragLook = true;    // ПКМ — обзор перетаскиванием
   });
+  window.addEventListener('mouseup', () => { ui.dragLook = false; });
+  canvas.addEventListener('mouseleave', () => { ui.mouseInside = false; });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
