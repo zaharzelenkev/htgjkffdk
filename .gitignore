@@ -1,0 +1,2 @@
+# Локальные артефакты сборки и тестов (three.js, Playwright, исходные части index.html)
+.cache/
