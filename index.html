@@ -3263,6 +3263,8 @@ function startGame(THREE) {
   $('btnPauseRestart').addEventListener('click', restart);
   $('btnPauseHelp').addEventListener('click', () => { $('pauseScreen').classList.add('hidden'); showHelpModal(); });
   $('btnMute').addEventListener('click', toggleMute);
+  // после клика снимаем фокус с кнопки, иначе Пробел (бег) или Enter нажимали бы её снова
+  document.addEventListener('click', (e) => { const b = e.target.closest && e.target.closest('button'); if (b) b.blur(); });
   $('btnScenario').addEventListener('click', openScenarioModal);
   $('btnRestart').addEventListener('click', restart);
   $('btnHelp').addEventListener('click', showHelpModal);
